@@ -52,6 +52,24 @@ workspace's `sdk_context = "relative/context.json"` records its actual built SDK
 identity in that consumer's `mdp.lock` before compilation. This resolves a pinned
 source SDK into exact artifact hashes; it does not select a moving SDK version.
 
+## Preparing input archives
+
+Workspace manifests accept the same locked `[[dependencies]]` as project
+manifests. `mdp workspace lock` records their exact declarations in
+`mdp.workspace.lock`. `--keep-dependencies` refreshes the source snapshot only
+when those declarations match the existing lock. `mdp workspace build`
+downloads or reads the locked archives, verifies their SHA-256 and sets
+`MDP_DEP_<NAME>` for its producer commands. Dry runs leave the input cache alone.
+
+Use `[dependencies.prepare]` to unpack an archive. `archive` accepts `tar`
+(including gzip, xz and bzip2 compression) or `tar-zstd` (requires `zstd`).
+Set `max_bytes` to the maximum expanded file size in total. Optional `root`
+selects an archive subdirectory, `required` lists paths that must be present and
+`verify` maps relative files to their SHA-256. `MDP_INPUT_<NAME>` points to the
+verified tree. Optional `environment` binds the same path to a producer's
+existing `MDP_` variable. A damaged tree fails validation before build commands
+run. Artifacts are materialized only inside the workspace's `.mdp` directory.
+
 ## A repository outside the workspace
 
 An independently checked-out consumer can use an explicitly selected local SDK:

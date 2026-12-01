@@ -165,11 +165,18 @@ def locked(project, context=None):
 def sync(project):
     """Fetch locked opaque dependency archives into a verified content-addressed cache."""
     root, cfg, lock = locked(project)
+    cache_dependencies(root, lock['dependencies'])
+    return root, cfg, lock
+
+
+def cache_dependencies(root, entries):
+    """Share verified archive acquisition between a project and a workspace."""
     cache = root / '.mdp' / 'cache'
+    require(cache.resolve() == cache, 'dependency cache must remain inside the workspace')
     cache.mkdir(parents=True, exist_ok=True)
-    for dep in lock['dependencies']:
+    for dep in entries:
         target = cache / dep['sha256']
-        if target.is_file() and digest(target) == dep['sha256']:
+        if target.is_file() and not target.is_symlink() and digest(target) == dep['sha256']:
             continue
         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
             temporary = Path(stream.name)
@@ -195,7 +202,7 @@ def sync(project):
             finally:
                 temporary.unlink(missing_ok=True)
         print(f"verified dependency: {dep['name']} {dep['version']}")
-    return root, cfg, lock
+    return cache
 
 
 def build(project, context=None):
@@ -486,6 +493,9 @@ def main(argv=None):
             item.add_argument('--select', action='append')
             item.add_argument('-j', '--jobs', type=int, default=4)
             item.add_argument('--dry-run', action='store_true')
+        else:
+            item.add_argument('--keep-dependencies', action='store_true',
+                              help='refresh source inputs while requiring the existing dependency lock')
     args = parser.parse_args(argv)
     try:
         if args.command == 'lock':
@@ -511,7 +521,7 @@ def main(argv=None):
         elif args.command == 'workspace':
             from . import workspace
             if args.operation == 'lock':
-                workspace.lock(args.file)
+                workspace.lock(args.file, args.keep_dependencies)
             else:
                 require(args.jobs > 0, 'jobs must be positive')
                 workspace.build(args.file, args.select, args.jobs, args.dry_run)

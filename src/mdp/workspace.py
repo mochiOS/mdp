@@ -9,6 +9,7 @@ import tomllib
 import fcntl
 
 from .cli import Error, atomic_json, digest, encoded, identifier, relative, require, verify
+from .inputs import locked_inputs, prepare_inputs
 
 
 def read(path):
@@ -177,12 +178,19 @@ def profile_state(root, data):
     return result
 
 
-def lock(path):
+def lock(path, keep_dependencies=False):
     """Write an explicit source/SDK lock; never resolve moving Git branches."""
     root, data, projects = read(path)
+    dependencies = locked_inputs(data)
+    lock_path = root / 'mdp.workspace.lock'
+    if keep_dependencies:
+        previous = json.loads(lock_path.read_text()).get('dependencies', []) if lock_path.is_file() else []
+        require(previous == dependencies, 'workspace dependencies changed; review and run mdp workspace lock explicitly')
     value = {'format': 1, 'inputs': profile_state(root, data),
              'projects': {name: source_state(p['source']) for name, p in projects.items()}}
-    atomic_json(root / 'mdp.workspace.lock', value)
+    if dependencies:
+        value['dependencies'] = dependencies
+    atomic_json(lock_path, value)
     return value
 
 
@@ -222,6 +230,7 @@ def build(path, selected=None, jobs=4, dry_run=False):
     """Serialize workspace builds while keeping producer logic in its own repository."""
     root = Path(path).resolve().parent
     directory = root / '.mdp'
+    require(directory.resolve() == directory, 'workspace cache must remain inside the workspace')
     directory.mkdir(exist_ok=True)
     with (directory / 'workspace-build.lock').open('a') as held:
         try:
@@ -241,6 +250,8 @@ def build_locked(path, selected=None, jobs=4, dry_run=False):
     lock_path = root / 'mdp.workspace.lock'
     require(lock_path.is_file(), 'workspace lock missing; run mdp workspace lock')
     locked = json.loads(lock_path.read_text())
+    dependencies = locked_inputs(data)
+    require(locked.get('dependencies', []) == dependencies, 'workspace dependencies changed; review and run mdp workspace lock')
     inputs = profile_state(root, data)
     require(locked.get('format') == 1 and locked.get('inputs') == inputs, 'workspace configuration/SDK inputs changed; run mdp workspace lock')
     require(set(locked.get('projects', {})) == set(projects), 'workspace registry changed; run mdp workspace lock')
@@ -263,6 +274,8 @@ def build_locked(path, selected=None, jobs=4, dry_run=False):
     for key, value in data.get('environment', {}).items():
         require(isinstance(key, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key) and isinstance(value, str), 'invalid workspace environment')
         environment[key] = value.replace('{workspace}', str(root))
+    environment.update(prepare_inputs(root, dependencies))
+    environment['MDP_WORKSPACE_LOCK_FILE'] = str(lock_path)
     for name in names:
         project = projects[name]
         cfg = project['config']['build']
