@@ -7,6 +7,7 @@ import re
 import subprocess
 import tomllib
 import fcntl
+from concurrent.futures import ThreadPoolExecutor
 
 from .cli import Error, atomic_json, digest, encoded, identifier, relative, require, verify
 from .inputs import locked_inputs, prepare_inputs
@@ -47,6 +48,21 @@ def source_state(path):
         after_index = subprocess.check_output(['git', '-C', str(path), 'ls-files', '--stage', '-z'])
         if head == after and index == after_index:return state
     raise Error(f'{path}: Git state kept changing while reading source inputs; retry the build')
+
+
+def measure_sources(projects, names, jobs=4):
+    """Read each checkout once within one phase. Never reuse pre-build snapshots after a command."""
+    paths = {name: projects[name]['source'] for name in names}
+    if not paths:
+        return {}
+    unique = list(dict.fromkeys(paths.values()))
+    workers = max(1, min(jobs, len(unique), 4))
+    if workers == 1:
+        states = {path: source_state(path) for path in unique}
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            states = dict(zip(unique, pool.map(source_state, unique)))
+    return {name: states[path] for name, path in paths.items()}
 
 
 def read_source_state(path, head):
@@ -187,7 +203,7 @@ def lock(path, keep_dependencies=False):
         previous = json.loads(lock_path.read_text()).get('dependencies', []) if lock_path.is_file() else []
         require(previous == dependencies, 'workspace dependencies changed; review and run mdp workspace lock explicitly')
     value = {'format': 1, 'inputs': profile_state(root, data),
-             'projects': {name: source_state(p['source']) for name, p in projects.items()}}
+             'projects': measure_sources(projects, projects)}
     if dependencies:
         value['dependencies'] = dependencies
     atomic_json(lock_path, value)
@@ -257,7 +273,7 @@ def build_locked(path, selected=None, jobs=4, dry_run=False):
     require(set(locked.get('projects', {})) == set(projects), 'workspace registry changed; run mdp workspace lock')
     names = order(projects, selected)
     consumed = set(names).union(*(closures[name] for name in names))
-    states = {name: source_state(projects[name]['source']) for name in consumed}
+    states = measure_sources(projects, consumed, jobs)
     for name, state in states.items():
         expected = locked['projects'][name]
         require(all(state[k] == expected[k] for k in ('content_sha256',)),
@@ -331,9 +347,9 @@ def build_locked(path, selected=None, jobs=4, dry_run=False):
         receipts[name] = state
         atomic_json(receipts_path, receipts)
     require(profile_state(root, data) == inputs, "workspace configuration/SDK inputs changed during build")
+    final = measure_sources(projects, consumed, jobs)
     for name in consumed:
-        after = source_state(projects[name]["source"])
-        require(after['content_sha256'] == states[name]['content_sha256'],
+        require(final[name]['content_sha256'] == states[name]['content_sha256'],
                 f"{name}: source changed during workspace build; composition lock is not updated")
     if receipts:
         valid = {}
@@ -346,8 +362,12 @@ def build_locked(path, selected=None, jobs=4, dry_run=False):
                 continue
             if any(not (root / relative(value)).is_file() for value in cfg.get('inputs', [])):
                 continue
-            current = {key: source_state(projects[key]['source']) for key in {name, *cfg.get('sources', [])}}
-            key = build_key(name, cfg, current, inputs, {dep: valid[dep] for dep in deps}, root)
+            # A selected build can also compose unchanged, previously built products.
+            # Measure their sources on first use, outside the producer loop.
+            for source in {name, *cfg.get('sources', [])}:
+                if source not in final:
+                    final[source] = source_state(projects[source]['source'])
+            key = build_key(name, cfg, final, inputs, {dep: valid[dep] for dep in deps}, root)
             receipt = receipts.get(name, {})
             if receipt.get('input_sha256') != key:
                 continue

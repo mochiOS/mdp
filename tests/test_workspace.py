@@ -16,6 +16,32 @@ from mdp.pipeline import expand
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_shared_source_is_measured_once_per_phase_and_fresh_after_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / 'lib'
+            p.mkdir()
+            subprocess.run(['git', 'init', '-q', str(p)], check=True)
+            (p / 'source').write_text('initial')
+            (p / 'mdp.toml').write_text('format=1\n[build]\ncommand=["true"]\n')
+            cfg = root / 'mdp.workspace.toml'
+            cfg.write_text('format=1\ntarget="test"\nabi="test"\n' + ''.join(
+                f'[[projects]]\nname="{name}"\npath="lib"\n' for name in ('first', 'second')))
+            subprocess.run(['git','-C',str(p),'add','.'],check=True)
+            subprocess.run(['git','-C',str(p),'-c','commit.gpgsign=false','-c','user.name=Test',
+                '-c','user.email=test@example.invalid','commit','-qm','source'],check=True)
+            with patch.object(workspace, 'source_state', wraps=workspace.source_state) as measure:
+                first = workspace.lock(cfg)
+                self.assertEqual(measure.call_count, 1)
+                self.assertEqual(first['projects']['first'], first['projects']['second'])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    workspace.build(cfg, dry_run=True)
+                self.assertEqual(measure.call_count, 2)
+                (p / 'source').write_text('edited')
+                with self.assertRaisesRegex(Error, 'source changed'):
+                    workspace.build(cfg, dry_run=True)
+                self.assertEqual(measure.call_count, 3)
+
     def test_real_workspace_pipeline_cache_and_artifact_dependencies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
